@@ -101,7 +101,7 @@ func main() {
 		r.Route("/api/admin", func(r chi.Router) {
 			r.Post("/login", handlers.LoginAdmin)
 			r.Group(func(r chi.Router) {
-				r.Use(middleware.OptionalAdminAuth)
+				r.Use(middleware.AdminAuth)
 				r.Get("/me", handlers.GetCurrentAdmin)
 				r.Put("/me", handlers.UpdateCurrentAdmin)
 				r.Get("/audit", handlers.GetAuditLogs)
