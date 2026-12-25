@@ -1,7 +1,9 @@
+
 package middleware
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -10,70 +12,67 @@ import (
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
-// Context keys as plain strings to match handler usage
+// Context keys kept as strings for compatibility with existing handlers.
 const (
 	AdminClaimsKey = "adminClaims"
 	TeamClaimsKey  = "teamClaims"
 )
 
-// OptionalAdminAuth middleware extracts admin claims if present but doesn't require auth
-// Use this for endpoints that behave differently for admins vs public users
+// OptionalAdminAuth extracts admin claims when a valid token is present.
 func OptionalAdminAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authHeader := r.Header.Get("Authorization")
-		if authHeader != "" && strings.HasPrefix(authHeader, "Bearer ") {
-			tokenString := strings.TrimPrefix(authHeader, "Bearer ")
-			claims, err := models.ValidateAdminToken(tokenString)
-			if err == nil {
-				// Valid JWT - store claims in context
-				ctx := context.WithValue(r.Context(), "adminClaims", claims)
-				next.ServeHTTP(w, r.WithContext(ctx))
-				return
+
+		if strings.HasPrefix(authHeader, "Bearer ") {
+			tokenString := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+
+			if tokenString != "" {
+				claims, err := models.ValidateAdminToken(tokenString)
+				if err == nil && claims != nil {
+					ctx := context.WithValue(r.Context(), AdminClaimsKey, claims)
+					r = r.WithContext(ctx)
+				}
 			}
-			// Invalid token - continue without admin claims (don't reject)
 		}
-		// No token or invalid - continue without admin claims
+
 		next.ServeHTTP(w, r)
 	})
 }
 
-// AdminAuth middleware validates admin authentication via JWT or legacy password
+// AdminAuth requires a valid admin JWT.
 func AdminAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Try JWT auth first (Authorization: Bearer <token>)
 		authHeader := r.Header.Get("Authorization")
-		if authHeader != "" && strings.HasPrefix(authHeader, "Bearer ") {
-			tokenString := strings.TrimPrefix(authHeader, "Bearer ")
-			// Debug: Log token validation attempt
-			if len(tokenString) > 20 {
-				println("Auth middleware: Validating token:", tokenString[:20]+"...")
-			}
-			claims, err := models.ValidateAdminToken(tokenString)
-			if err == nil {
-				println("Auth middleware: Token valid for admin:", claims.Email)
-				// Valid JWT - store claims in context using plain string key
-				ctx := context.WithValue(r.Context(), "adminClaims", claims)
-				next.ServeHTTP(w, r.WithContext(ctx))
-				return
-			}
-			// Invalid JWT token
-			println("Auth middleware: Token validation failed:", err.Error())
+
+		if !strings.HasPrefix(authHeader, "Bearer ") {
+			respondUnauthorized(w, "Not authorized as admin")
+			return
+		}
+
+		tokenString := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+		if tokenString == "" {
 			respondUnauthorized(w, "Invalid or expired token")
 			return
 		}
 
-		println("Auth middleware: No Bearer token in Authorization header")
-		respondUnauthorized(w, "Not authorized as admin")
+		claims, err := models.ValidateAdminToken(tokenString)
+		if err != nil || claims == nil {
+			respondUnauthorized(w, "Invalid or expired token")
+			return
+		}
+
+		ctx := context.WithValue(r.Context(), AdminClaimsKey, claims)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
-// RequireSuperAdmin middleware ensures the admin has super_admin role
+// RequireSuperAdmin ensures that only super admins can access the route.
 func RequireSuperAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		claims, ok := r.Context().Value("adminClaims").(*models.AdminClaims)
-		if !ok {
-			// Legacy auth doesn't have claims - treat as super_admin for backward compatibility
-			next.ServeHTTP(w, r)
+		claims, ok := r.Context().Value(AdminClaimsKey).(*models.AdminClaims)
+
+		if !ok || claims == nil {
+			respondUnauthorized(w, "Admin authentication required")
 			return
 		}
 
@@ -86,77 +85,83 @@ func RequireSuperAdmin(next http.Handler) http.Handler {
 	})
 }
 
-// TeamAuth middleware validates team authentication via JWT
+// TeamAuth requires a valid team JWT.
 func TeamAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authHeader := r.Header.Get("Authorization")
-		if authHeader != "" && strings.HasPrefix(authHeader, "Bearer ") {
-			tokenString := strings.TrimPrefix(authHeader, "Bearer ")
-			claims, err := models.ValidateTeamToken(tokenString)
-			if err == nil {
-				// Valid JWT - store claims in context using plain string key
-				ctx := context.WithValue(r.Context(), "teamClaims", claims)
-				next.ServeHTTP(w, r.WithContext(ctx))
-				return
-			}
-			// Invalid JWT token
+
+		if !strings.HasPrefix(authHeader, "Bearer ") {
+			respondUnauthorized(w, "Not authorized as team")
+			return
+		}
+
+		tokenString := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+		if tokenString == "" {
 			respondUnauthorized(w, "Invalid or expired team token")
 			return
 		}
 
-		respondUnauthorized(w, "Not authorized as team")
+		claims, err := models.ValidateTeamToken(tokenString)
+		if err != nil || claims == nil || claims.TeamID.IsZero() {
+			respondUnauthorized(w, "Invalid or expired team token")
+			return
+		}
+
+		ctx := context.WithValue(r.Context(), TeamClaimsKey, claims)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
-// GetAdminFromContext extracts admin claims from request context
+// GetAdminFromContext extracts admin claims.
 func GetAdminFromContext(r *http.Request) *models.AdminClaims {
-	claims, ok := r.Context().Value("adminClaims").(*models.AdminClaims)
-	if !ok {
+	claims, ok := r.Context().Value(AdminClaimsKey).(*models.AdminClaims)
+	if !ok || claims == nil {
 		return nil
 	}
 	return claims
 }
 
-// GetTeamFromContext extracts team claims from request context
+// GetTeamFromContext extracts team claims.
 func GetTeamFromContext(r *http.Request) *models.TeamClaims {
-	claims, ok := r.Context().Value("teamClaims").(*models.TeamClaims)
-	if !ok {
+	claims, ok := r.Context().Value(TeamClaimsKey).(*models.TeamClaims)
+	if !ok || claims == nil {
 		return nil
 	}
 	return claims
 }
 
-// GetTeamIDFromContext extracts team ID from request context
+// GetTeamIDFromContext extracts the team ID.
 func GetTeamIDFromContext(ctx context.Context) (primitive.ObjectID, bool) {
 	claims, ok := ctx.Value(TeamClaimsKey).(*models.TeamClaims)
-	if !ok {
+
+	if !ok || claims == nil || claims.TeamID.IsZero() {
 		return primitive.NilObjectID, false
 	}
+
 	return claims.TeamID, true
 }
 
-// FlexibleAuth middleware tries both admin and team authentication
-// It doesn't reject if both fail; it just populates whatever it can find.
+// FlexibleAuth attempts admin or team authentication.
+// Authentication remains optional for routes using this middleware alone.
 func FlexibleAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authHeader := r.Header.Get("Authorization")
-		if authHeader != "" && strings.HasPrefix(authHeader, "Bearer ") {
-			tokenString := strings.TrimPrefix(authHeader, "Bearer ")
 
-			// Try Admin JWT
-			adminClaims, err := models.ValidateAdminToken(tokenString)
-			if err == nil {
-				ctx := context.WithValue(r.Context(), AdminClaimsKey, adminClaims)
-				next.ServeHTTP(w, r.WithContext(ctx))
-				return
-			}
+		if strings.HasPrefix(authHeader, "Bearer ") {
+			tokenString := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
 
-			// Try Team JWT
-			teamClaims, err := models.ValidateTeamToken(tokenString)
-			if err == nil {
-				// Safety: Ensure it's a real team token (not an admin token that partially parsed)
-				// Admin tokens have adminId, Team tokens have id (TeamID in struct)
-				if !teamClaims.TeamID.IsZero() {
+			if tokenString != "" {
+				adminClaims, err := models.ValidateAdminToken(tokenString)
+
+				if err == nil && adminClaims != nil {
+					ctx := context.WithValue(r.Context(), AdminClaimsKey, adminClaims)
+					next.ServeHTTP(w, r.WithContext(ctx))
+					return
+				}
+
+				teamClaims, err := models.ValidateTeamToken(tokenString)
+
+				if err == nil && teamClaims != nil && !teamClaims.TeamID.IsZero() {
 					ctx := context.WithValue(r.Context(), TeamClaimsKey, teamClaims)
 					next.ServeHTTP(w, r.WithContext(ctx))
 					return
@@ -164,44 +169,53 @@ func FlexibleAuth(next http.Handler) http.Handler {
 			}
 		}
 
-		// Continue without claims if none found/valid
 		next.ServeHTTP(w, r)
 	})
 }
 
-// RequireAdminOrQualifiedTeam allows access if requester is an admin
-// OR if requester is a qualified, non-eliminated team for the specified round.
+// RequireAdminOrQualifiedTeam allows an admin or a qualified team.
 func RequireAdminOrQualifiedTeam(roundNumber int) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// 1. Check for Admin
-			if r.Context().Value(AdminClaimsKey) != nil {
+
+			// Verify admin claims.
+			adminClaims, isAdmin := r.Context().Value(AdminClaimsKey).(*models.AdminClaims)
+
+			if isAdmin && adminClaims != nil {
 				next.ServeHTTP(w, r)
 				return
 			}
 
-			// 2. Check for Team
+			// Verify team claims.
 			teamID, hasTeam := GetTeamIDFromContext(r.Context())
+
 			if !hasTeam || teamID.IsZero() {
 				respondUnauthorized(w, "Authentication required (Admin or Team)")
 				return
 			}
 
 			eventID, ok := GetEventIDFromContext(r.Context())
+
 			if !ok {
 				respondUnauthorized(w, "Event context not found")
 				return
 			}
 
-			// 3. Check Team Qualification
+			// Check team qualification.
 			if !models.IsTeamQualifiedForRound(r.Context(), eventID, teamID, roundNumber) {
-				respondForbidden(w, fmt.Sprintf("Team is not qualified for Round %d. You must pass previous rounds to access this content.", roundNumber))
+				respondForbidden(w, fmt.Sprintf(
+					"Team is not qualified for Round %d. You must pass previous rounds to access this content.",
+					roundNumber,
+				))
 				return
 			}
 
-			// 4. Check Team Elimination
+			// Check team elimination.
 			if models.IsTeamEliminatedFromRound(r.Context(), eventID, teamID, roundNumber) {
-				respondForbidden(w, fmt.Sprintf("Team has been eliminated from Round %d and cannot participate.", roundNumber))
+				respondForbidden(w, fmt.Sprintf(
+					"Team has been eliminated from Round %d and cannot participate.",
+					roundNumber,
+				))
 				return
 			}
 
@@ -210,14 +224,22 @@ func RequireAdminOrQualifiedTeam(roundNumber int) func(http.Handler) http.Handle
 	}
 }
 
+// Standard JSON unauthorized response.
 func respondUnauthorized(w http.ResponseWriter, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(401)
-	w.Write([]byte(`{"success":false,"error":"` + message + `"}`))
+	writeErrorResponse(w, http.StatusUnauthorized, message)
 }
 
+// Standard JSON forbidden response.
 func respondForbidden(w http.ResponseWriter, message string) {
+	writeErrorResponse(w, http.StatusForbidden, message)
+}
+
+func writeErrorResponse(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(403)
-	w.Write([]byte(`{"success":false,"error":"` + message + `"}`))
+	w.WriteHeader(status)
+
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"success": false,
+		"error":   message,
+	})
 }
