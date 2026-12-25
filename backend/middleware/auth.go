@@ -46,23 +46,23 @@ func AdminAuth(next http.Handler) http.Handler {
 			tokenString := strings.TrimPrefix(authHeader, "Bearer ")
 			// Debug: Log token validation attempt
 			if len(tokenString) > 20 {
-				println("Auth middleware: Validating token:", tokenString[:20]+"...")
+				
 			}
 			claims, err := models.ValidateAdminToken(tokenString)
 			if err == nil {
-				println("Auth middleware: Token valid for admin:", claims.Email)
+				
 				// Valid JWT - store claims in context using plain string key
 				ctx := context.WithValue(r.Context(), "adminClaims", claims)
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
 			// Invalid JWT token
-			println("Auth middleware: Token validation failed:", err.Error())
+			
 			respondUnauthorized(w, "Invalid or expired token")
 			return
 		}
 
-		println("Auth middleware: No Bearer token in Authorization header")
+		
 		respondUnauthorized(w, "Not authorized as admin")
 	})
 }
@@ -71,18 +71,19 @@ func AdminAuth(next http.Handler) http.Handler {
 func RequireSuperAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		claims, ok := r.Context().Value("adminClaims").(*models.AdminClaims)
-		if !ok {
-			// Legacy auth doesn't have claims - treat as super_admin for backward compatibility
-			next.ServeHTTP(w, r)
-			return
-		}
+		if !ok || claims == nil {
+    respondUnauthorized(w, "Admin authentication required")
+    return
+}
 
-		if claims.Role != models.RoleSuperAdmin {
-			respondForbidden(w, "Super admin access required")
-			return
-		}
+if claims.Role != models.RoleSuperAdmin {
+    respondForbidden(w, "Super admin access required")
+    return
+}
 
-		next.ServeHTTP(w, r)
+next.ServeHTTP(w, r)
+
+		
 	})
 }
 
